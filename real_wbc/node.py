@@ -1,14 +1,36 @@
-"""Run record12 standing on the ROS 2 interface used by Dex-RL."""
+"""Run record12 WBC on the ROS 2 interface used by Dex-RL."""
 
 import argparse
+import math
 from pathlib import Path
 from queue import Empty
 import sys
 import time
 
+from ros_sim.joy import BACK_LIMIT, LIMITS, valid_joy
+
 
 MOTOR_TOPICS = ('/leg/cmd_ctrl', '/waist/cmd_ctrl', '/arm/cmd_ctrl')
 PERIOD = .01
+FORWARD_LIMIT = .4
+
+
+def _walk_velocity(joystick, flag):
+    """Use the Dex-RL velocity fields in the neutral selector mode only."""
+    axes = joystick.joy_map
+    if not flag.enable or joystick.check_button_pressed_nums(axes):
+        return None
+    speeds = flag.x_speed_command, flag.y_speed_command, flag.yaw_speed_command
+    if not all(math.isfinite(speed) for speed in speeds):
+        return None
+    vx, vy, yaw = (
+        0. if abs(stick) < .05 else round(min(upper, max(lower, speed)), 2)
+        for stick, speed, (lower, upper) in zip(
+            (axes.y1, axes.x1, axes.x2), speeds,
+            ((-BACK_LIMIT, FORWARD_LIMIT), (-LIMITS[1], LIMITS[1]), (-LIMITS[2], LIMITS[2])),
+        )
+    )
+    return (0. if 0. < vx < .10 else vx, vy, yaw)
 
 
 class _AnkleConversionGuard:
@@ -59,14 +81,13 @@ def main(argv=None):
 
     from gait import contract
     from realtime.viewer_common import ensure_models
-    from ros_sim.joy import valid_joy
-    from .control import HardwareCycle, StandingPolicy
+    from .control import HardwareCycle, WalkingPolicy
 
     config = yaml.safe_load(config_path.read_text())
     if config.get('sim') is not False or config.get('dt') != PERIOD or config.get('motor_num') != 29:
         parser.error('Expected Dex-RL real mode with 29 motors and a 100 Hz control period')
     ensure_models()
-    policy = StandingPolicy()
+    policy = WalkingPolicy()
     data = RobotData(29, 35)
     data.config_file_ = str(config_path)
 
@@ -88,17 +109,19 @@ def main(argv=None):
         loop = HardwareCycle(interface, stop, zero, policy, FSMStateName, publish=args.publish)
         joy_time = None
         joy_timed_out = False
+        walk_command = None
         a_pressed = False
         wbc_requested = False
         started = False
         start = time.monotonic()
 
         def receive_joy(message):
-            nonlocal joy_time, joy_timed_out, a_pressed, wbc_requested
+            nonlocal joy_time, joy_timed_out, a_pressed, wbc_requested, walk_command
             if valid_joy(message.axes):
                 joystick.joy_map_read(message)
                 joystick.joy_flag_update()
                 flag = joystick.get_joy_flag()
+                walk_command = _walk_velocity(joystick, flag)
                 pressed = message.axes[8] == 1.0
                 if not flag.enable or flag.fsm_state_command != 'gotoWALKAMP':
                     wbc_requested = False
@@ -112,7 +135,7 @@ def main(argv=None):
             return args.publish and any(node.count_publishers(topic) > 1 for topic in MOTOR_TOPICS)
 
         def tick():
-            nonlocal started, joy_timed_out, wbc_requested
+            nonlocal started, joy_timed_out, wbc_requested, walk_command
             now = time.monotonic()
             flag = joystick.get_joy_flag()
             if shared_command_topics():
@@ -121,6 +144,7 @@ def main(argv=None):
                 return
             if now - joy_time > .3:
                 wbc_requested = False
+                walk_command = None
                 if started:
                     flag.fsm_state_command = 'gotoSTOP'
                     loop.damping_stop(flag)
@@ -133,7 +157,7 @@ def main(argv=None):
             try:
                 previous = loop.phase
                 requested, wbc_requested = wbc_requested, False
-                loop.step(flag, now - start, wbc_requested=requested)
+                loop.step(flag, now - start, wbc_requested=requested, walk_command=walk_command)
                 started = True
                 if previous != loop.phase:
                     phase = 'WBC' if loop.phase == FSMStateName.WALKAMP else loop.phase.name

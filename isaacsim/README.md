@@ -47,7 +47,7 @@ export ROS_DOMAIN_ID=148
 
 开窗静站，按 D → 取消 D → 按 A 后启用三轴控制。前进 0.10–0.40 m/s，后退和横移到 0.30 m/s，转向到 0.45 rad/s，每档 0.05。勾选 C 收步并退出行走使能。勾选 F 归零，取消后恢复当前滑杆指令。Joy 断流 0.30 秒时收步，再起步需要重新按 D → A。关闭 Isaac Sim 窗口可保存记录并退出。可加 `--seconds` 限制运行时长。
 
-上述按键行为适用于 Isaac Sim。现场按键、姿态保持和掉线阻尼见 [真机零速入口](../docs/DEPLOYMENT_RECOMMENDATIONS.md#6-真机零速入口)。
+上述按键行为适用于 Isaac Sim。现场按键、姿态保持和掉线阻尼见 [真机遥控入口](../docs/DEPLOYMENT_RECOMMENDATIONS.md#6-真机遥控入口)。
 
 [Isaac Sim 遥操作窗口截图](../docs/videos/Isaac-Sim原生窗口.png)
 

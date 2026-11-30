@@ -1,4 +1,4 @@
-"""Dex-RL motor I/O, ZERO state and record12 standing control."""
+"""Dex-RL motor I/O, ZERO state and online record12 WBC."""
 
 import json
 from pathlib import Path
@@ -10,39 +10,31 @@ import numpy as np
 from dex_mimic.deployment.dex_rl_ankle import DexRLAnkleTransmission, JointCommand, JointState
 from dex_mimic.deployment.runtime import quat_to_mat
 from gait import contract
-from realtime.omni_preview import OmniPreview, yaw_rot
+from realtime.omni_preview import ZERO, OmniPreview, yaw_rot
 from realtime.sim import initial_controller
 
 
-WARM_START_FRAMES = 15  # 0.3 s at the contract's 50 Hz policy rate.
-HANDOFF_TICKS = WARM_START_FRAMES * 2  # 100 Hz motor commands, with both endpoints included.
+HANDOFF_TICKS = 30  # 0.3 s at 100 Hz, with both endpoints included.
 ZERO_SETTLE_SECONDS = .20
 ZERO_FEEDBACK_MAX_AGE = .10
 ZERO_POSITION_TOLERANCE = .10  # rad
 ZERO_VELOCITY_TOLERANCE = .20  # rad/s
+PREVIEW_TRIM_FRAME = 400
 
 
-class StandingPolicy:
-    """50 Hz stand reference, initialized before the motor loop starts."""
+class WalkingPolicy:
+    """50 Hz footstep references and frozen record12 inference."""
 
     def __init__(self):
         root = Path(__file__).resolve().parents[1]
-        calibration = json.loads((root / 'ros_sim/forward_calibration.json').read_text())
-        options = json.loads((root / 'realtime/omni_calibration.json').read_text())
-        preview = OmniPreview(calibration, options)
-        with TemporaryDirectory(prefix='dex-wbc-stand-') as directory:
-            self.controller = initial_controller(preview, Path(directory))
+        self.calibration = json.loads((root / 'ros_sim/forward_calibration.json').read_text())
+        self.options = json.loads((root / 'realtime/omni_calibration.json').read_text())
+        self.preview = OmniPreview(self.calibration, self.options)
+        with TemporaryDirectory(prefix='dex-wbc-real-') as directory:
+            self.controller = initial_controller(self.preview, Path(directory))
         if self.controller.root_feedback:
             raise ValueError('This hardware entry requires a proprioceptive WBC policy')
-        # Preserve the planner's initial IK convergence, then hold its stationary tail.
-        goals = np.stack([preview.goal(frame) for frame in range(WARM_START_FRAMES + 1)])
-        if not np.array_equal(goals[-2], goals[-1]):
-            raise ValueError('Zero-speed WBC reference did not reach a stationary goal')
-        self.controller.reference['goal'] = np.concatenate((goals, goals[-1:]))
-        self.controller.frames = len(goals) + 1
-        self.controller.reference['root_R'] = np.repeat(self.controller.reference['root_R'][:1],
-                                                        self.controller.frames, axis=0)
-        self.limits = preview.ik.limits
+        self.limits = self.preview.ik.limits
         self.kp = np.array(contract['kp'], dtype=float)
         self.kd = np.array(contract['kd'], dtype=float)
         # Dex-Mimic uses these gains for both its preparation pose and standing.
@@ -54,14 +46,25 @@ class StandingPolicy:
             self.kp[wrists], self.kd[wrists] = 200., 2.
 
     def enter(self, quaternion):
-        self.controller.reset()
         rotation = quat_to_mat(quaternion)
-        self.controller.reference['root_R'][:] = yaw_rot(np.arctan2(rotation[1, 0], rotation[0, 0]))
+        self.heading = np.arctan2(rotation[1, 0], rotation[0, 0])
+        self.preview = OmniPreview(self.calibration, self.options, model=self.preview.ik.model)
+        self.frame = 0
+        self.controller.reset()
 
-    def step(self, state, quaternion, gyro):
+    def step(self, state, quaternion, gyro, walk_command):
+        preview = self.preview
+        frame = self.frame
+        if frame >= PREVIEW_TRIM_FRAME:
+            frame = preview.trim_history(frame)
+        preview.command(frame, walk_command)
         ctl = self.controller
-        ctl.frame = min(ctl.frame, ctl.frames - 2)
+        # The planner owns the clock. Inference reuses one writable reference slot.
+        ctl.frame = 0
+        ctl.reference['goal'][0] = preview.goal(frame)
+        ctl.reference['root_R'][0] = yaw_rot(self.heading + preview.angles[frame])
         target = ctl.step(state.position, state.velocity, quaternion, gyro)
+        self.frame = frame + 1
         return np.clip(target, self.limits[:, 0], self.limits[:, 1])
 
 
@@ -87,7 +90,7 @@ class HardwareCycle:
         self.zeros = np.zeros(len(contract['joint_names']))
         self.tail = slice(interface.floating_base_dof, None)
 
-    def step(self, flag, time_passed, *, wbc_requested=False):
+    def step(self, flag, time_passed, *, wbc_requested=False, walk_command=ZERO):
         io, data, tail = self.interface, self.data, self.tail
         io.update_sensor_states()
         io.update_robot_state()
@@ -103,7 +106,7 @@ class HardwareCycle:
 
         def joint_control(state):
             nonlocal serial_command
-            command = self._joint_command(state, flag, wbc_requested)
+            command = self._joint_command(state, flag, wbc_requested, walk_command)
             serial_command = JointCommand(*(value.copy() for value in command))
             return serial_command
 
@@ -148,6 +151,7 @@ class HardwareCycle:
         elif phase == self.states.WALKAMP:
             self.tick = 0
             self._handoff_origin = self._last_serial_command
+            self._walk_armed = False
 
     def _exit_phase(self):
         if self.phase == self.states.ZERO:
@@ -156,7 +160,7 @@ class HardwareCycle:
             self.stop_state.on_exit()
             self._stop_holding = False
 
-    def _joint_command(self, state, flag, wbc_requested):
+    def _joint_command(self, state, flag, wbc_requested, walk_command):
         data, tail = self.data, self.tail
         data.q_a_[tail], data.q_dot_a_[tail], data.tau_a_[tail] = state
         self._transition(flag, state, wbc_requested)
@@ -175,8 +179,11 @@ class HardwareCycle:
             quaternion = data.get_robot_quat()
             if self.tick == 0:
                 self.policy.enter(quaternion)
+            if walk_command == ZERO:
+                self._walk_armed = True
             if self.tick % 2 == 0:
-                self.target = self.policy.step(state, quaternion, data.get_angular_velocity())
+                velocity = walk_command if self._walk_armed and self.tick >= HANDOFF_TICKS else None
+                self.target = self.policy.step(state, quaternion, data.get_angular_velocity(), velocity or ZERO)
             target = JointCommand(self.target, self.zeros, self.zeros, self.policy.kp, self.policy.kd)
             command = self._handoff_command(target)
             self.tick += 1

@@ -10,6 +10,7 @@ from gait import bundle, contract, dt, smooth
 
 LOOKAHEAD = contract['goal_frames']
 STEP = 25
+COM_FILTER_HALF_WINDOW = 125
 ROT = np.eye(3, dtype=np.float32)
 ROT6 = ROT[:, :2].reshape(-1)
 
@@ -106,6 +107,7 @@ class Preview:
         height = self.ik.neutral_height-nominal.crouch
         cop = self.center(feet,nominal)
         self.origin = Block(0,0,'stand',0,feet,cop,height,np.zeros(2),0.)
+        self._com_filter_height = height
         self.blocks = [Block(0,250,'stand',0,feet,cop,height,np.zeros(2),0.)]
         self.speed = 0.
         self.positions = []
@@ -241,11 +243,12 @@ class Preview:
                 self.feet[ix] = b.feet
                 self.cop[ix] = previous.cop + whole[:,None]*(b.cop-previous.cop)
             previous = b
-        tim = np.arange(-125,126)*dt
-        omega = np.sqrt(9.81/max(.6,self.origin.height-.14))
+        window = COM_FILTER_HALF_WINDOW
+        tim = np.arange(-window,window+1)*dt
+        omega = np.sqrt(9.81/max(.6,self._com_filter_height-.14))
         weights = np.exp(-omega*np.abs(tim))
         weights /= weights.sum()
-        self.com = np.stack([np.convolve(np.pad(x,125,mode='edge'),weights,mode='valid')
+        self.com = np.stack([np.convolve(np.pad(x,window,mode='edge'),weights,mode='valid')
                              for x in self.cop.T],axis=1)
         if self.correction is not None:
             first,value = self.correction

@@ -4,7 +4,7 @@ from dataclasses import dataclass, replace
 import numpy as np
 
 from gait import dt, smooth
-from .preview import LOOKAHEAD, STEP, Block, Preview
+from .preview import COM_FILTER_HALF_WINDOW, LOOKAHEAD, STEP, Block, Preview
 
 ZERO = (0.,0.,0.)
 ZERO_FEET = np.zeros(2)
@@ -199,6 +199,26 @@ class OmniPreview(Preview):
             self.com[ix]=(1-weight)*old[ix]+weight*self.com[ix]
             self.correction=(first,self.com[ix].copy())
         self.revisions.append(dict(frame=frame,command=cmd,splice_frame=b.end))
+
+    def trim_history(self, frame):
+        """Rebase completed blocks while retaining the full COM filter context."""
+        boundary = next(i for i,b in enumerate(self.blocks) if b.end > frame-COM_FILTER_HALF_WINDOW)
+        if boundary == 0:
+            return frame
+        cut = self.blocks[boundary].start
+        self.origin = replace(self.blocks[boundary-1], start=0, end=0)
+        self.blocks = [replace(b, start=b.start-cut, end=b.end-cut) for b in self.blocks[boundary:]]
+        self.positions = self.positions[cut:]
+        self.joints = self.joints[cut:]
+        self.angles = self.angles[cut:]
+        self.revisions = [dict(r, frame=r['frame']-cut, splice_frame=r['splice_frame']-cut)
+                          for r in self.revisions if r['frame'] >= cut]
+        if self.correction is not None:
+            first, values = self.correction
+            remaining = values[max(0, cut-first):]
+            self.correction = (max(0, first-cut), remaining) if len(remaining) else None
+        self.rebuild()
+        return frame-cut
 
     def rebuild(self):
         super().rebuild()

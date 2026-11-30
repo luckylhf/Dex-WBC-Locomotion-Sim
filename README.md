@@ -36,9 +36,9 @@ tar --zstd -xf packages/Dex-WBC-Locomotion-Sim-Linux-x86_64-Py311-wheels.tar.zst
 
 抱箱入口为 `empty`、`load-1kg`、`load-10kg-stand`、`load-10kg-forward`、`load-10kg-omni`。每次运行指定一个新的输出目录。双视角渲染可加 `--video`，需 FFmpeg、EGL/OpenGL 和 DejaVu Sans。
 
-## 真机零速联调
+## 真机遥控联调
 
-[`run_real.sh`](run_real.sh) 提供 29 轴空手零速 WBC。它使用 Dex-RL 的本体接口和踝部双电机转换，目标环境为 Ubuntu 24.04 x86_64、ROS 2 Jazzy、CPython 3.12 及 Dex-RL 的 `sptlib_python`。本仓库的 CPython 3.11 离线 wheels 用于仿真。
+[`run_real.sh`](run_real.sh) 提供 29 轴空手 WBC，可读取遥控器的前后、横移和转向指令。它使用 Dex-RL 的本体接口和踝部双电机转换，目标环境为 Ubuntu 24.04 x86_64、ROS 2 Jazzy、CPython 3.12 及 Dex-RL 的 `sptlib_python`。本仓库的 CPython 3.11 离线 wheels 用于仿真。
 
 在配置好本体环境并启动厂商驱动和手柄节点后，可用以下命令读取反馈并计算命令。
 
@@ -46,7 +46,7 @@ tar --zstd -xf packages/Dex-WBC-Locomotion-Sim-Linux-x86_64-Py311-wheels.tar.zst
 ./run_real.sh --dex-rl-root /path/to/Dex-RL
 ```
 
-D 进入 `ZERO`，站稳后按 A 接入 WBC，C 锁存姿态保持。D 和 A 共用 Dex-Mimic 的 29 轴站立增益。接管首拍沿用 `ZERO` 的目标，随后在 0.3 秒内渐入 WBC 目标。默认只计算命令，显式加 `--publish` 才下发整机命令。入口已做离线对拍，真机静站、行走和带载仍待各自验收。[启动与保护逻辑](docs/DEPLOYMENT_RECOMMENDATIONS.md#6-真机零速入口)
+D 进入 `ZERO`，站稳后按 A 接入 WBC，C 锁存姿态保持。D 和 A 共用 Dex-Mimic 的 29 轴站立增益。接管首拍沿用 `ZERO` 的目标，随后在 0.3 秒内渐入站立 WBC，确认摇杆回中后可起步。行走中摇杆回中触发减速收步。默认只计算命令，显式加 `--publish` 才下发整机命令。速度链已离线验证，真机站走停和带载需分别验收。[启动与保护逻辑](docs/DEPLOYMENT_RECOMMENDATIONS.md#6-真机遥控入口)
 
 ## 共享网格与首次运行
 

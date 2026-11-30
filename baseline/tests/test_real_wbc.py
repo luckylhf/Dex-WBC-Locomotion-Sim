@@ -7,8 +7,9 @@ from unittest.mock import patch
 import numpy as np
 
 from gait import contract
-from real_wbc.control import HANDOFF_TICKS, HardwareCycle, StandingPolicy
-from real_wbc.node import _AnkleConversionGuard
+from real_wbc.control import HANDOFF_TICKS, PREVIEW_TRIM_FRAME, ZERO, HardwareCycle, WalkingPolicy
+from real_wbc.node import _AnkleConversionGuard, _walk_velocity
+from realtime.omni_preview import OmniPreview
 from test_dex_rl_ankle import CoupledSolver
 
 
@@ -86,7 +87,7 @@ class HardwareIntegrationTest(unittest.TestCase):
 
         observations = []
 
-        def policy_command(state, quaternion, gyro):
+        def policy_command(state, quaternion, gyro, velocity):
             observations.append(state.position.copy())
             target = state.position.copy()
             target[5] += .1
@@ -162,8 +163,8 @@ class HardwareIntegrationTest(unittest.TestCase):
         entries = []
         calls = []
 
-        def wbc_step(state, quaternion, gyro):
-            calls.append(state.position.copy())
+        def wbc_step(state, quaternion, gyro, velocity):
+            calls.append((state.position.copy(), velocity))
             return wbc_position.copy()
 
         zero = SimpleNamespace(on_enter=lambda: None, on_exit=lambda: None, run=zero_command,
@@ -172,7 +173,7 @@ class HardwareIntegrationTest(unittest.TestCase):
         controller = SimpleNamespace(root_feedback=False, reference={'root_R': np.eye(3)[None]})
         with patch('real_wbc.control.OmniPreview', return_value=preview), \
              patch('real_wbc.control.initial_controller', return_value=controller):
-            policy = StandingPolicy()
+            policy = WalkingPolicy()
         policy.enter = entries.append
         policy.step = wbc_step
         expected_kp = np.array(contract['kp'])
@@ -201,17 +202,18 @@ class HardwareIntegrationTest(unittest.TestCase):
             hardware.step(flag, i*.01)
         last_zero_motor_command = io.sent[-1][1].copy()
 
-        hardware.step(flag, .48, wbc_requested=True)
+        velocity = (.2, -.1, .15)
+        hardware.step(flag, .48, wbc_requested=True, walk_command=velocity)
         self.assertEqual(hardware.phase, Mode.WALKAMP)
         self.assertEqual(len(entries), 1)
-        np.testing.assert_allclose(calls[0][4:6], [.14, .04])
+        np.testing.assert_allclose(calls[0][0][4:6], [.14, .04])
         np.testing.assert_array_equal(data.q_d_s_[6:], zero_position)
         np.testing.assert_array_equal(io.sent[-1][1], last_zero_motor_command)
         np.testing.assert_array_equal(data.joint_kp_p_, expected_kp)
         np.testing.assert_array_equal(data.joint_kd_p_, expected_kd)
 
         for tick in range(1, HANDOFF_TICKS + 1):
-            hardware.step(flag, .48 + tick*.01)
+            hardware.step(flag, .48 + tick*.01, walk_command=velocity)
             self.assertEqual(len(calls), tick // 2 + 1)
             s = tick / HANDOFF_TICKS
             blend = s**2 * (3. - 2. * s)
@@ -219,15 +221,86 @@ class HardwareIntegrationTest(unittest.TestCase):
             np.testing.assert_array_equal(data.joint_kp_p_, expected_kp)
             np.testing.assert_array_equal(data.joint_kd_p_, expected_kd)
         np.testing.assert_array_equal(data.q_d_s_[6:], wbc_position)
+        self.assertTrue(all(command == ZERO for _, command in calls))
+
+        hardware.step(flag, .79, walk_command=ZERO)
+        hardware.step(flag, .80, walk_command=velocity)
+        self.assertEqual(calls[-1][1], velocity)
+        hardware.step(flag, .81, walk_command=None)
+        hardware.step(flag, .82, walk_command=None)
+        self.assertEqual(calls[-1][1], ZERO)
 
         flag.fsm_state_command = 'gotoZERO'
-        hardware.step(flag, .79)
+        hardware.step(flag, .83)
         np.testing.assert_array_equal(data.joint_kp_p_, expected_kp)
         np.testing.assert_array_equal(data.joint_kd_p_, expected_kd)
         flag.fsm_state_command = 'gotoWALKAMP'
-        hardware.step(flag, .80, wbc_requested=True)
+        hardware.step(flag, .84, wbc_requested=True)
         self.assertEqual(hardware.phase, Mode.ZERO)
         self.assertEqual(len(entries), 1)
+
+    def test_walk_velocity_preserves_dex_rl_direction_and_clears_disabled_modes(self):
+        axes = SimpleNamespace(y1=1., x1=1., x2=-1., selector=0.)
+        joy = SimpleNamespace(joy_map=axes, check_button_pressed_nums=lambda axes: axes.selector != 0.)
+        flag = SimpleNamespace(enable=True, x_speed_command=.8, y_speed_command=-.5, yaw_speed_command=.8)
+        self.assertEqual(_walk_velocity(joy, flag), (.4, -.3, .45))
+        axes.y1, flag.x_speed_command = -1., -.5
+        self.assertEqual(_walk_velocity(joy, flag), (-.3, -.3, .45))
+        axes.y1 = axes.x1 = axes.x2 = .02
+        self.assertEqual(_walk_velocity(joy, flag), ZERO)
+        axes.selector = 1.
+        self.assertIsNone(_walk_velocity(joy, flag))
+        axes.selector = 0.
+        flag.enable = False
+        self.assertIsNone(_walk_velocity(joy, flag))
+
+    def test_online_goals_change_motor_output_and_complete_the_stop(self):
+        policy = WalkingPolicy()
+
+        def replay(velocity):
+            io = FakeDexRL()
+            data = io.robot_data_
+            zero = SimpleNamespace(on_enter=lambda: None, on_exit=lambda: None,
+                                   run=lambda flag: np.copyto(data.q_d_, data.q_a_),
+                                   q_factor_=1., interp_max_=1.)
+            loop = HardwareCycle(io, HoldingStop(data), zero, policy, Mode, publish=True)
+            flag = SimpleNamespace(fsm_state_command='gotoZERO', enable=True)
+            for tick in range(23):
+                loop.step(flag, tick*.01)
+            flag.fsm_state_command = 'gotoWALKAMP'
+            for tick in range(550):
+                command = velocity if 32 <= tick < 212 else ZERO
+                loop.step(flag, (23+tick)*.01, wbc_requested=(tick == 0), walk_command=command)
+            self.assertEqual(loop.phase, Mode.WALKAMP)
+            self.assertEqual(policy.preview.intent, ZERO)
+            self.assertEqual(policy.preview.phase(policy.frame-1).kind, 'stand')
+            return np.stack([target for _, target in io.sent[23:]])
+
+        stand = replay(ZERO)
+        for velocity in ((.2, 0., 0.), (-.1, 0., 0.), (0., .2, 0.), (0., -.2, 0.),
+                         (0., 0., .25), (0., 0., -.25)):
+            with self.subTest(velocity=velocity):
+                moving = replay(velocity)
+                np.testing.assert_array_equal(stand[:32], moving[:32])
+                self.assertGreater(np.max(np.abs(stand[32:] - moving[32:])), .01)
+                self.assertTrue({'walk', 'brake', 'gather'} <= {b.kind for b in policy.preview.blocks})
+
+    def test_trimming_keeps_goals_and_heading_across_speed_changes(self):
+        policy = WalkingPolicy()
+        original = policy.preview
+        trimmed = OmniPreview(policy.calibration, policy.options, model=original.ik.model)
+        schedule = {10: (.2, 0., 0.), 375: (0., 0., .25), 401: ZERO, 520: (0., -.2, 0.)}
+        frame, velocity = 0, ZERO
+        for tick in range(650):
+            if frame >= PREVIEW_TRIM_FRAME:
+                frame = trimmed.trim_history(frame)
+            velocity = schedule.get(tick, velocity)
+            original.command(tick, velocity)
+            trimmed.command(frame, velocity)
+            np.testing.assert_array_equal(trimmed.goal(frame), original.goal(tick))
+            self.assertEqual(trimmed.angles[frame], original.angles[tick])
+            frame += 1
+        self.assertLess(frame, PREVIEW_TRIM_FRAME)
 
     def test_invalid_hardware_interface_is_rejected_before_solver_creation(self):
         for setting, value in (('sim', True), ('initialized', False), ('fun_s2p', None)):
