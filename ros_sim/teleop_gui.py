@@ -51,7 +51,8 @@ class WbcTeleopGui(gui_monitor.TeleopGuiApp):
         controls = ttk.Frame(main)
         controls.grid(row=4, column=0, columnspan=2, sticky='ew', pady=(8, 4))
         self.button_vars = {}
-        for column, (key, label) in enumerate((('d', 'D 准备'), ('a', 'A 行走'), ('c', 'C'))):
+        d_label, a_label = ('D 准备', 'A 行走') if self.isaac else ('D 挂绳', 'A 脱绳')
+        for column, (key, label) in enumerate((('d', d_label), ('a', a_label), ('c', 'C'))):
             var = tk.BooleanVar(master=self.root)
             self.button_vars[key] = var
             ttk.Checkbutton(controls, text=label, variable=var,

@@ -46,7 +46,7 @@ tar --zstd -xf packages/Dex-WBC-Locomotion-Sim-Linux-x86_64-Py311-wheels.tar.zst
 ./run_real.sh --dex-rl-root /path/to/Dex-RL
 ```
 
-D 进入 `ZERO`，站稳后按 A 接入 WBC，C 锁存姿态保持。接管首拍继承 `ZERO` 的目标和增益，随后在 0.3 秒内渐入。默认只计算命令，显式加 `--publish` 才下发整机命令。入口已做离线对拍，真机静站、行走和带载仍待各自验收。[启动与保护逻辑](docs/DEPLOYMENT_RECOMMENDATIONS.md#6-真机零速入口)
+D 进入 `ZERO`，站稳后按 A 接入 WBC，C 锁存姿态保持。D 和 A 共用 Dex-Mimic 的 29 轴站立增益。接管首拍沿用 `ZERO` 的目标，随后在 0.3 秒内渐入 WBC 目标。默认只计算命令，显式加 `--publish` 才下发整机命令。入口已做离线对拍，真机静站、行走和带载仍待各自验收。[启动与保护逻辑](docs/DEPLOYMENT_RECOMMENDATIONS.md#6-真机零速入口)
 
 ## 共享网格与首次运行
 

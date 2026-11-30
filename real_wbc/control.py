@@ -43,8 +43,15 @@ class StandingPolicy:
         self.controller.reference['root_R'] = np.repeat(self.controller.reference['root_R'][:1],
                                                         self.controller.frames, axis=0)
         self.limits = preview.ik.limits
-        self.kp = np.asarray(contract['kp'])
-        self.kd = np.asarray(contract['kd'])
+        self.kp = np.array(contract['kp'], dtype=float)
+        self.kd = np.array(contract['kd'], dtype=float)
+        # Dex-Mimic uses these gains for both its preparation pose and standing.
+        for side in ('l', 'r'):
+            elbow_yaw = contract['joint_names'].index(f'elbow_yaw_{side}_joint')
+            wrists = [contract['joint_names'].index(f'wrist_{axis}_{side}_joint')
+                      for axis in ('pitch', 'roll')]
+            self.kp[elbow_yaw], self.kd[elbow_yaw] = 150., 5.
+            self.kp[wrists], self.kd[wrists] = 200., 2.
 
     def enter(self, quaternion):
         self.controller.reset()
@@ -160,8 +167,10 @@ class HardwareCycle:
                 self._stop_holding = True
             controller = self.stop_state if self.phase == self.states.STOP else self.zero
             controller.run(flag)
+            kp, kd = ((self.policy.kp, self.policy.kd) if self.phase == self.states.ZERO
+                      else (data.joint_kp_p_, data.joint_kd_p_))
             command = JointCommand(data.q_d_[tail], data.q_dot_d_[tail], data.tau_d_[tail],
-                                   data.joint_kp_p_, data.joint_kd_p_)
+                                   kp, kd)
         else:
             quaternion = data.get_robot_quat()
             if self.tick == 0:
@@ -182,13 +191,9 @@ class HardwareCycle:
             return target
         progress = self.tick / HANDOFF_TICKS
         blend = progress**2 * (3. - 2. * progress)
-        kp_before, kp_after = (1. - blend) * start.kp, blend * target.kp
-        kp = kp_before + kp_after
-        kd = (1. - blend) * start.kd + blend * target.kd
-        # ZERO and standing WBC both command zero speed and feedforward effort.
-        # Weight position by KP so the serial PD effort interpolates at the same feedback.
-        position = (kp_before * start.position + kp_after * target.position) / kp
-        return JointCommand(position, self.zeros, self.zeros, kp, kd)
+        # ZERO and standing WBC share gains, so only the position target is blended.
+        position = (1. - blend) * start.position + blend * target.position
+        return JointCommand(position, self.zeros, self.zeros, target.kp, target.kd)
 
     def damping_stop(self, flag, position=None):
         self._exit_phase()

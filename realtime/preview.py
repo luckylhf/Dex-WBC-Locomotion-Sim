@@ -31,8 +31,8 @@ class Block:
 
 
 class LegIK:
-    def __init__(self, cfg):
-        self.model = m = mujoco.MjModel.from_binary_path(str(bundle/'model.mjb'))
+    def __init__(self, cfg, *, model=None):
+        self.model = m = mujoco.MjModel.from_binary_path(str(bundle/'model.mjb')) if model is None else model
         self.data = d = mujoco.MjData(m)
         names = contract['joint_names']
         ids = [m.joint('robot/'+name).id for name in names]
@@ -98,10 +98,10 @@ class LegIK:
 class Preview:
     """Commit contact blocks near the policy lookahead, and extrapolate the last command."""
 
-    def __init__(self, calibration):
+    def __init__(self, calibration, *, model=None):
         self.cfg = lru_cache(maxsize=128)(lambda speed: recipe_for(speed,calibration))
         nominal = self.cfg(.1)
-        self.ik = LegIK(nominal)
+        self.ik = LegIK(nominal, model=model)
         feet = self.ik.neutral_feet.copy()
         height = self.ik.neutral_height-nominal.crouch
         cop = self.center(feet,nominal)

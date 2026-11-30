@@ -3,7 +3,6 @@ from collections import deque
 import json
 from pathlib import Path
 import socket
-import struct
 import sys
 import time
 
@@ -11,15 +10,16 @@ import glfw
 import mujoco
 import numpy as np
 
+from ros_sim.suspension import POSE_HEADER, SHOULDERS
+
 FRAME_PERIOD = 1 / 60
 DISPLAY_DELAY = .015
-STAMP = struct.Struct('=d')
 
 
 class PoseStream:
     def __init__(self, connection, model):
         self.connection = connection
-        self.size = STAMP.size + model.nq * np.dtype(np.float64).itemsize
+        self.size = POSE_HEADER.size + model.nq * np.dtype(np.float64).itemsize
         self.samples = deque(maxlen=8)
         self.velocity = np.empty(model.nv)
         self.model = model
@@ -32,25 +32,27 @@ class PoseStream:
                 return True
             if not packet:
                 return False
-            when = STAMP.unpack_from(packet)[0]
-            pose = np.frombuffer(packet, dtype=np.float64, offset=STAMP.size)
-            self.samples.append((when, pose))
+            when, visible, *point = POSE_HEADER.unpack_from(packet)
+            pose = np.frombuffer(packet, dtype=np.float64, offset=POSE_HEADER.size)
+            self.samples.append((when, pose, np.asarray(point).reshape(2, 3) if visible else None))
             if wait:
                 return True
 
     def pose_at(self, when, qpos):
         while len(self.samples) > 2 and self.samples[1][0] <= when:
             self.samples.popleft()
-        start, first = self.samples[0]
-        end, second = self.samples[-1] if len(self.samples) == 1 else self.samples[1]
+        start, first, first_anchor = self.samples[0]
+        end, second, second_anchor = self.samples[-1] if len(self.samples) == 1 else self.samples[1]
         if when <= start or end <= start:
             qpos[:] = first
         elif when >= end:
             qpos[:] = second
+            return second_anchor
         else:
             qpos[:] = first
             mujoco.mj_differentiatePos(self.model, self.velocity, end-start, first, second)
             mujoco.mj_integratePos(self.model, qpos, self.velocity, when-start)
+        return first_anchor
 
 
 def camera_controls(window, model, camera):
@@ -93,6 +95,7 @@ def write_timing(path, swapped, draw_ms, latest_age_ms, framebuffer):
 
 def render(window, model, stream, timing_path):
     data = mujoco.MjData(model)
+    shoulders = [model.body(name).id for name in SHOULDERS]
     camera = mujoco.MjvCamera()
     camera.type = mujoco.mjtCamera.mjCAMERA_TRACKING
     camera.trackbodyid = model.body('robot/pelvis').id
@@ -122,11 +125,18 @@ def render(window, model, stream, timing_path):
             framebuffer = glfw.get_framebuffer_size(window)
             if not all(framebuffer):
                 continue
-            stream.pose_at(started-DISPLAY_DELAY, data.qpos)
+            anchors = stream.pose_at(started-DISPLAY_DELAY, data.qpos)
             mujoco.mj_kinematics(model, data)
             mujoco.mj_comPos(model, data)
             mujoco.mj_camlight(model, data)
             mujoco.mjv_updateScene(model, data, options, None, camera, mujoco.mjtCatBit.mjCAT_ALL, scene)
+            if anchors is not None and scene.ngeom + len(shoulders) <= scene.maxgeom:
+                for shoulder, anchor in zip(shoulders, anchors):
+                    rope = scene.geoms[scene.ngeom]
+                    mujoco.mjv_initGeom(rope, mujoco.mjtGeom.mjGEOM_CAPSULE, np.zeros(3), np.zeros(3),
+                                        np.eye(3).ravel(), np.array([1., .65, .15, 1.], dtype=np.float32))
+                    mujoco.mjv_connector(rope, mujoco.mjtGeom.mjGEOM_CAPSULE, .008, data.xpos[shoulder], anchor)
+                    scene.ngeom += 1
             rect = mujoco.MjrRect(0, 0, *framebuffer)
             mujoco.mjr_render(rect, scene, context)
             glfw.swap_buffers(window)

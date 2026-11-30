@@ -36,12 +36,12 @@ class OmniBlock(Block):
 
 
 class OmniPreview(Preview):
-    def __init__(self, calibration, options):
+    def __init__(self, calibration, options, *, model=None):
         self.intent = ZERO
         self.angles = []
         self.fixed_foot_rotation = None
         self.options = DEFAULTS | options
-        super().__init__(calibration)
+        super().__init__(calibration, model=model)
         self.origin = OmniBlock(**vars(self.origin))
         self.blocks = [OmniBlock(**vars(b)) for b in self.blocks]
 

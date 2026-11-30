@@ -222,6 +222,8 @@ def run(args, loop, worker, teleop):
     epoch = loop.simulation.get_clock().now().nanoseconds
     deadline, target, state = start, None, ready['state']
     ticks, repeats, max_wall, missed, error = 0, 0, 0., 0, None
+    gate = loop.start_gate
+    suspension_active, prepare_requests = False, 0
     stamps = []
     try:
         while rclpy.ok() and (not end or ticks < round(end/CONTROL_PERIOD)):
@@ -238,19 +240,26 @@ def run(args, loop, worker, teleop):
                 loop.wait_for(lambda: loop.joy_count > previous_joy_count and loop.joy == events[ticks], 'scripted Joy velocity')
                 print(f'{ticks*CONTROL_PERIOD:6.2f}s {loop.joy}', flush=True)
             ns = epoch + ticks * 10_000_000
+            if gate is not None and ticks % 2 == 0 and gate.prepare_requests != prepare_requests:
+                state = worker.call('reset')
+                prepare_requests = gate.prepare_requests
+                suspension_active = True
+                print(f'{ticks*CONTROL_PERIOD:6.2f}s D: restored the suspended starting pose', flush=True)
             feedback = loop.read_state(state, ns)
+            suspend = gate is not None and gate.prepared
             if ticks % 2 == 0:
                 command = loop.joy if trials or time.monotonic()-loop.joy_time <= args.joy_timeout else ZERO
-                target = worker.call('infer', feedback, command)
+                target = worker.call('infer', feedback, ZERO if suspend or suspension_active else command, suspend)
             else:
                 repeats += 1
             applied = loop.motor_command(target, ready['kp'], ready['kd'], ns)
             if applied[0] != target:
                 raise ValueError('Unexpected ROS motor position quantization')
             stamps.append(time.monotonic()-start)
-            reply = worker.call('advance', *applied)
+            reply = worker.call('advance', *applied, suspend)
             ticks += 1
             state = reply['state']
+            suspension_active = reply['suspension_active']
             if reply['body_contacts']:
                 error = 'non-foot ground contact'
                 break

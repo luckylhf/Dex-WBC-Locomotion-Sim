@@ -56,19 +56,25 @@ class StartGate:
         self.prepared = False
         self.armed = False
         self.a_pressed = False
+        self.d_pressed = False
+        self.prepare_requests = 0
 
     def update(self, axes):
         if not valid_joy(axes):
             return ZERO
         a_pressed = axes[8] > .5
+        d_pressed = axes[11] > .5
         if axes[10] > .5:
             self.prepared = self.armed = False
-        elif axes[11] > .5:
+        elif d_pressed:
             self.armed = False
             if not a_pressed:
+                if not self.prepared or not self.d_pressed:
+                    self.prepare_requests += 1
                 self.prepared = True
         elif a_pressed and not self.a_pressed and self.prepared and axes[7] >= -.5:
             self.armed = True
             self.prepared = False
         self.a_pressed = a_pressed
+        self.d_pressed = d_pressed
         return velocity(axes) if self.armed else ZERO

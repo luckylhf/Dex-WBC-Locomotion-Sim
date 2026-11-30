@@ -25,6 +25,9 @@ class JoyTest(unittest.TestCase):
         self.assertEqual(gate.update(axes), ZERO)  # A alone.
         axes[8], axes[11] = 0., 1.
         self.assertEqual(gate.update(axes), ZERO)  # D prepares.
+        self.assertEqual(gate.prepare_requests, 1)
+        self.assertEqual(gate.update(axes), ZERO)  # Holding D must not repeat the reset.
+        self.assertEqual(gate.prepare_requests, 1)
         axes[8] = 1.
         self.assertEqual(gate.update(axes), ZERO)  # Pressing A while holding D.
         axes[11] = 0.
@@ -43,6 +46,9 @@ class JoyTest(unittest.TestCase):
         self.assertEqual(gate.update(axes), ZERO)  # C returns to the initial gate.
         axes[10], axes[8] = 0., 1.
         self.assertEqual(gate.update(axes), ZERO)
+        axes[8], axes[11] = 0., 1.
+        self.assertEqual(gate.update(axes), ZERO)
+        self.assertEqual(gate.prepare_requests, 2)
 
 
 if __name__ == '__main__':

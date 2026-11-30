@@ -6,7 +6,8 @@ from unittest.mock import patch
 
 import numpy as np
 
-from real_wbc.control import HANDOFF_TICKS, HardwareCycle
+from gait import contract
+from real_wbc.control import HANDOFF_TICKS, HardwareCycle, StandingPolicy
 from real_wbc.node import _AnkleConversionGuard
 from test_dex_rl_ankle import CoupledSolver
 
@@ -146,7 +147,7 @@ class HardwareIntegrationTest(unittest.TestCase):
         np.testing.assert_allclose(data.q_d_s_[10:12], [.14, .04])
         self.assertEqual(io.fun_s2p.calls.count('get_p_des'), 29)
 
-    def test_handoff_requires_a_new_request_and_blends_pd_every_motor_tick(self):
+    def test_handoff_requires_a_new_request_and_uses_the_same_gains_as_zero(self):
         io = FakeDexRL()
         data = io.robot_data_
         zero_position = np.zeros(29)
@@ -167,11 +168,23 @@ class HardwareIntegrationTest(unittest.TestCase):
 
         zero = SimpleNamespace(on_enter=lambda: None, on_exit=lambda: None, run=zero_command,
                                q_factor_=1., interp_max_=1.)
-        policy = SimpleNamespace(enter=entries.append, step=wbc_step,
-                                 kp=np.full(29, 120.), kd=np.full(29, 8.))
+        preview = SimpleNamespace(ik=SimpleNamespace(limits=None), goal=lambda frame: np.zeros(1))
+        controller = SimpleNamespace(root_feedback=False, reference={'root_R': np.eye(3)[None]})
+        with patch('real_wbc.control.OmniPreview', return_value=preview), \
+             patch('real_wbc.control.initial_controller', return_value=controller):
+            policy = StandingPolicy()
+        policy.enter = entries.append
+        policy.step = wbc_step
+        expected_kp = np.array(contract['kp'])
+        expected_kd = np.array(contract['kd'])
+        expected_kp[[19, 26]], expected_kd[[19, 26]] = 150., 5.
+        expected_kp[[20, 21, 27, 28]], expected_kd[[20, 21, 27, 28]] = 200., 2.
+
         hardware = HardwareCycle(io, HoldingStop(data), zero, policy, Mode, publish=True)
         flag = SimpleNamespace(fsm_state_command='gotoZERO', enable=True)
         hardware.step(flag, 0.)
+        np.testing.assert_array_equal(data.joint_kp_p_, expected_kp)
+        np.testing.assert_array_equal(data.joint_kd_p_, expected_kd)
 
         flag.fsm_state_command = 'gotoWALKAMP'
         hardware.step(flag, .01, wbc_requested=True)
@@ -194,25 +207,23 @@ class HardwareIntegrationTest(unittest.TestCase):
         np.testing.assert_allclose(calls[0][4:6], [.14, .04])
         np.testing.assert_array_equal(data.q_d_s_[6:], zero_position)
         np.testing.assert_array_equal(io.sent[-1][1], last_zero_motor_command)
-        np.testing.assert_array_equal(data.joint_kp_p_, 50.)
-        np.testing.assert_array_equal(data.joint_kd_p_, 3.)
+        np.testing.assert_array_equal(data.joint_kp_p_, expected_kp)
+        np.testing.assert_array_equal(data.joint_kd_p_, expected_kd)
 
         for tick in range(1, HANDOFF_TICKS + 1):
             hardware.step(flag, .48 + tick*.01)
             self.assertEqual(len(calls), tick // 2 + 1)
             s = tick / HANDOFF_TICKS
             blend = s**2 * (3. - 2. * s)
-            q, qd = data.q_a_[6:], data.q_dot_a_[6:]
-            actual_pd = data.joint_kp_p_*(data.q_d_s_[6:] - q) - data.joint_kd_p_*qd
-            expected_pd = (1. - blend)*(50.*(zero_position - q) - 3.*qd)
-            expected_pd += blend*(120.*(wbc_position - q) - 8.*qd)
-            np.testing.assert_allclose(actual_pd, expected_pd, atol=1e-12)
+            np.testing.assert_allclose(data.q_d_s_[6:], (1. - blend)*zero_position + blend*wbc_position)
+            np.testing.assert_array_equal(data.joint_kp_p_, expected_kp)
+            np.testing.assert_array_equal(data.joint_kd_p_, expected_kd)
         np.testing.assert_array_equal(data.q_d_s_[6:], wbc_position)
-        np.testing.assert_array_equal(data.joint_kp_p_, policy.kp)
-        np.testing.assert_array_equal(data.joint_kd_p_, policy.kd)
 
         flag.fsm_state_command = 'gotoZERO'
         hardware.step(flag, .79)
+        np.testing.assert_array_equal(data.joint_kp_p_, expected_kp)
+        np.testing.assert_array_equal(data.joint_kd_p_, expected_kd)
         flag.fsm_state_command = 'gotoWALKAMP'
         hardware.step(flag, .80, wbc_requested=True)
         self.assertEqual(hardware.phase, Mode.ZERO)

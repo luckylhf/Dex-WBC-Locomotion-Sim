@@ -16,7 +16,7 @@ record12 原世界模型为 50 Hz 预测器。发布的专项检查用原生状�
 
 ## 真机零速闭环
 
-`run_real.sh` 使用 Dex-RL 驱动接口读取和校准电机及 IMU 反馈。左右踝的并联电机状态先转换为串联反馈，再进入 29 轴 `STOP`、`ZERO` 或零速 WBC。`ZERO` 到 WBC 接管期间，首拍沿用上一拍 `ZERO` 命令，随后按 100 Hz 下发节拍混合位置和 KP/KD，WBC 本身按 50 Hz 更新。每拍的最终串联踝目标都换算为双电机命令，供驱动发布。入口默认只计算，现场按需显式启用发布。[真机启动与接管](DEPLOYMENT_RECOMMENDATIONS.md#6-真机零速入口)
+`run_real.sh` 使用 Dex-RL 驱动接口读取和校准电机及 IMU 反馈。左右踝的并联电机状态先转换为串联反馈，再进入 29 轴 `STOP`、`ZERO` 或零速 WBC。`ZERO` 和零速 WBC 共用 Dex-Mimic 的站立 KP/KD。接管首拍沿用上一拍 `ZERO` 命令，随后按 100 Hz 下发节拍渐入 WBC 位置目标，WBC 本身按 50 Hz 更新。每拍的最终串联踝目标都换算为双电机命令，供驱动发布。入口默认只计算，现场按需显式启用发布。[真机启动与接管](DEPLOYMENT_RECOMMENDATIONS.md#6-真机零速入口)
 
 ## 真机接口验证项
 
