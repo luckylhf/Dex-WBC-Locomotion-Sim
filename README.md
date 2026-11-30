@@ -36,9 +36,21 @@ tar --zstd -xf packages/Dex-WBC-Locomotion-Sim-Linux-x86_64-Py311-wheels.tar.zst
 
 抱箱入口为 `empty`、`load-1kg`、`load-10kg-stand`、`load-10kg-forward`、`load-10kg-omni`。每次运行指定一个新的输出目录。双视角渲染可加 `--video`，需 FFmpeg、EGL/OpenGL 和 DejaVu Sans。
 
+## 真机零速联调
+
+[`run_real.sh`](run_real.sh) 提供 29 轴空手零速 WBC。它使用 Dex-RL 的本体接口和踝部双电机转换，目标环境为 Ubuntu 24.04 x86_64、ROS 2 Jazzy、CPython 3.12 及 Dex-RL 的 `sptlib_python`。本仓库的 CPython 3.11 离线 wheels 用于仿真。
+
+在配置好本体环境并启动厂商驱动和手柄节点后，可用以下命令读取反馈并计算命令。
+
+```bash
+./run_real.sh --dex-rl-root /path/to/Dex-RL
+```
+
+D 进入 `ZERO`，站稳后按 A 接入 WBC，C 锁存姿态保持。接管首拍继承 `ZERO` 的目标和增益，随后在 0.3 秒内渐入。默认只计算命令，显式加 `--publish` 才下发整机命令。入口已做离线对拍，真机静站、行走和带载仍待各自验收。[启动与保护逻辑](docs/DEPLOYMENT_RECOMMENDATIONS.md#6-真机零速入口)
+
 ## 共享网格与首次运行
 
-MuJoCo 的 MJCF 和 Isaac Sim 的 URDF 共用一套显示网格和一套碰撞网格，位于 `baseline/assets/dex_evt/`。MuJoCo 首次运行自动编译并校验所需的 `.mjb`，也可用 `./run_v7.sh compile` 一次生成四个缓存。Isaac Sim 使用相同网格生成 USD，并使用对应的 MuJoCo 模型计算运动学和箱体参数。Git 忽略两类缓存。 两种仿真的 29 轴模型每脚均使用 7 根胶囊承担足底接触，脚部网格用于显示。
+MuJoCo 的 MJCF 和 Isaac Sim 的 URDF 共用一套显示网格和一套碰撞网格，位于 `baseline/assets/dex_evt/`。MuJoCo 首次运行自动编译并校验所需的 `.mjb`，也可用 `./run_v7.sh compile` 一次生成四个缓存。Isaac Sim 使用相同网格生成 USD，并使用对应的 MuJoCo 模型计算运动学和箱体参数。Git 忽略两类缓存。两种仿真的 29 轴模型每脚均使用 7 根胶囊承担足底接触，脚部网格用于显示。
 
 ## 箱子重量检测
 
@@ -72,13 +84,15 @@ m_inst = (F_box,left,z + F_box,right,z) / 9.81
 - **新增 10 kg 的接重、前进和多方向入口**用快速腕力滤波给双臂补偿。在两个抓持约束均激活、抓持位置误差 **<25 mm**、箱体没有额外穿透接触、腰前倾力矩为有限值、双腕竖直合力为正时，将合力限幅到 **0–160 N**，再以默认 **0.20 秒**时间常数低通。50 Hz 更新权重为 `1 − exp(−0.02/0.20) ≈ 0.0952`。手臂使用上一控制帧的滤波结果，按左右各一半，将竖直支撑力通过抓持点雅可比映射到关节前馈，并保留执行器限幅。快速路径无效时保持上一次滤波状态。持续失效后的降速、放箱或告警仍需另行验证。严格窗口和整数分档在这条路线中用于记录，停车收脚按方向及速度标定。[10 kg 手臂补偿](realtime/carry_load_transfer.py)
 - **腰和腿**使用同一对腕部测力和测矩。先把每侧腕点的力矩换算到腰部，即在腕部力矩上加上「腰到腕的力臂 × 腕力」，再取箱体反作用绕机器人左右轴的前倾分量。滤波后生成腰后仰参考和抗前倾前馈，默认参考增益 **0.20°/(N·m)**、后仰上限 **16°**。腿部重心参考后移量按「滤波前倾力矩 ÷（机器人自重＋腕部滤波竖直合力）」计算，默认乘数为 1。后仰程度同时受重量与抱箱力臂影响。[腰腿补偿实现](realtime/wrench_lean.py)
 
-### 真机从电流间接估重
+### 真机电流估重方案
 
 仿真使用 MuJoCo 的腕部六轴读数。真机方案从双臂各轴的**实测转矩分量电流**（如驱动器的 `I_q`）开始，同时采集关节角、速度和机身姿态。用已标定的转矩常数、减速比、传动效率、方向和电流零偏换算关节力矩，再减去手臂自身的重力、惯性和摩擦力矩。用当前姿态下的雅可比转置关系 `τ_load ≈ Jᵀw` 解算手端力和力矩，并统一力与力矩的参考点和坐标系。雅可比条件差、电流饱和、抓持滑移或箱体外部借力时应标记低置信度。双手稳定承重后，再按竖直合力估总质量并扣除真机实测的空箱皮重。该方法需用已称重的载荷、不同抱持姿态和抓持力臂标定。交付数据覆盖仿真名义预设，2–9 kg 逐档、盲测可辨识性、偏载和真机精度仍待验收。[真机接口说明](docs/ARCHITECTURE.md#真机接口验证项)
 
 [估重结果与日志字段](docs/ACCEPTANCE.md#mujoco-腕力估重结果与日志)
 
 ## 仿真演示
+
+视频来自圆柱脚底版本。当前胶囊脚底的运行结果见 [仿真验收](docs/ACCEPTANCE.md#胶囊脚底空手对照)。
 
 | 工况 | 演示 |
 | --- | --- |
@@ -90,9 +104,9 @@ m_inst = (F_box,left,z + F_box,right,z) / 9.81
 
 ## 验收与交付
 
-已验证工况、可复现记录和当前限制见 [仿真验收](docs/ACCEPTANCE.md)。Isaac Sim 的停车和并步仍有部分工况超限，真机需独立验收。
+当前胶囊脚底的 75 秒空手六方向对照中，MuJoCo 通过 4/6 档，Isaac Sim 通过 5/6 档，两者均通过静站。历史圆柱脚底验收含抱箱工况。逐档门槛和运行记录见 [仿真验收](docs/ACCEPTANCE.md)。
 
 - [控制架构](docs/ARCHITECTURE.md)
-- [真机部署建议](docs/DEPLOYMENT_RECOMMENDATIONS.md)
+- [真机部署与验证](docs/DEPLOYMENT_RECOMMENDATIONS.md)
 - [版本说明](docs/RELEASE_NOTES.md)
 - [GitHub 仓库交付说明](docs/GITHUB_PACKAGE.md)

@@ -1,0 +1,210 @@
+"""Dex-RL motor I/O, ZERO state and record12 standing control."""
+
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import time
+
+import numpy as np
+
+from dex_mimic.deployment.dex_rl_ankle import DexRLAnkleTransmission, JointCommand, JointState
+from dex_mimic.deployment.runtime import quat_to_mat
+from gait import contract
+from realtime.omni_preview import OmniPreview, yaw_rot
+from realtime.sim import initial_controller
+
+
+WARM_START_FRAMES = 15  # 0.3 s at the contract's 50 Hz policy rate.
+HANDOFF_TICKS = WARM_START_FRAMES * 2  # 100 Hz motor commands, with both endpoints included.
+ZERO_SETTLE_SECONDS = .20
+ZERO_FEEDBACK_MAX_AGE = .10
+ZERO_POSITION_TOLERANCE = .10  # rad
+ZERO_VELOCITY_TOLERANCE = .20  # rad/s
+
+
+class StandingPolicy:
+    """50 Hz stand reference, initialized before the motor loop starts."""
+
+    def __init__(self):
+        root = Path(__file__).resolve().parents[1]
+        calibration = json.loads((root / 'ros_sim/forward_calibration.json').read_text())
+        options = json.loads((root / 'realtime/omni_calibration.json').read_text())
+        preview = OmniPreview(calibration, options)
+        with TemporaryDirectory(prefix='dex-wbc-stand-') as directory:
+            self.controller = initial_controller(preview, Path(directory))
+        if self.controller.root_feedback:
+            raise ValueError('This hardware entry requires a proprioceptive WBC policy')
+        # Preserve the planner's initial IK convergence, then hold its stationary tail.
+        goals = np.stack([preview.goal(frame) for frame in range(WARM_START_FRAMES + 1)])
+        if not np.array_equal(goals[-2], goals[-1]):
+            raise ValueError('Zero-speed WBC reference did not reach a stationary goal')
+        self.controller.reference['goal'] = np.concatenate((goals, goals[-1:]))
+        self.controller.frames = len(goals) + 1
+        self.controller.reference['root_R'] = np.repeat(self.controller.reference['root_R'][:1],
+                                                        self.controller.frames, axis=0)
+        self.limits = preview.ik.limits
+        self.kp = np.asarray(contract['kp'])
+        self.kd = np.asarray(contract['kd'])
+
+    def enter(self, quaternion):
+        self.controller.reset()
+        rotation = quat_to_mat(quaternion)
+        self.controller.reference['root_R'][:] = yaw_rot(np.arctan2(rotation[1, 0], rotation[0, 0]))
+
+    def step(self, state, quaternion, gyro):
+        ctl = self.controller
+        ctl.frame = min(ctl.frame, ctl.frames - 2)
+        target = ctl.step(state.position, state.velocity, quaternion, gyro)
+        return np.clip(target, self.limits[:, 0], self.limits[:, 1])
+
+
+class HardwareCycle:
+    """100 Hz Dex-RL motor cycle. Only alternate ticks update the WBC target."""
+
+    def __init__(self, interface, stop, zero, policy, states, *, publish=False):
+        if not interface.initialized or interface.sim is not False or interface.fun_s2p is None:
+            raise ValueError('HardwareCycle requires an initialized Dex-RL real interface and ankle solver')
+        self.interface = interface
+        self.data = interface.robot_data_
+        self.stop_state = stop
+        self.zero = zero
+        self.policy = policy
+        self.states = states
+        self.publish = publish
+        self.phase = states.STOP
+        self._stop_holding = False
+        self._damping = False
+        self._last_serial_command = None
+        self._zero_stable_since = None
+        self.transmission = DexRLAnkleTransmission(contract['joint_names'], solver=interface.fun_s2p)
+        self.zeros = np.zeros(len(contract['joint_names']))
+        self.tail = slice(interface.floating_base_dof, None)
+
+    def step(self, flag, time_passed, *, wbc_requested=False):
+        io, data, tail = self.interface, self.data, self.tail
+        io.update_sensor_states()
+        io.update_robot_state()
+        data.time_now_ = time_passed
+        feedback = JointState(*(values[tail].copy() for values in (data.q_a_, data.q_dot_a_, data.tau_a_)))
+        if not flag.enable:
+            flag.fsm_state_command = 'gotoSTOP'
+            return self.damping_stop(flag, feedback.position)
+        if self._damping and flag.fsm_state_command != 'gotoZERO':
+            return self.damping_stop(flag, feedback.position)
+        self._damping = False
+        serial_command = None
+
+        def joint_control(state):
+            nonlocal serial_command
+            command = self._joint_command(state, flag, wbc_requested)
+            serial_command = JointCommand(*(value.copy() for value in command))
+            return serial_command
+
+        command = self.transmission.control_cycle(feedback, joint_control)
+        result = self._send(command, flag)
+        self._last_serial_command = serial_command
+        return result
+
+    def _zero_ready(self, state):
+        last = self._last_serial_command
+        now = time.monotonic()
+        fresh = all(now - self.interface.last_received.get(group, -np.inf) <= ZERO_FEEDBACK_MAX_AGE
+                    for group in ('leg', 'waist', 'arm', 'imu'))
+        if (not fresh or last is None or self.zero.q_factor_ < self.zero.interp_max_
+                or np.max(np.abs(last.position - state.position)) > ZERO_POSITION_TOLERANCE
+                or np.max(np.abs(state.velocity)) > ZERO_VELOCITY_TOLERANCE):
+            self._zero_stable_since = None
+            return False
+        elapsed = self.data.time_now_
+        if self._zero_stable_since is None:
+            self._zero_stable_since = elapsed
+        return elapsed - self._zero_stable_since >= ZERO_SETTLE_SECONDS
+
+    def _transition(self, flag, state, wbc_requested):
+        zero_ready = self.phase == self.states.ZERO and self._zero_ready(state)
+        if flag.fsm_state_command == 'gotoSTOP':
+            phase = self.states.STOP
+        elif flag.fsm_state_command == 'gotoZERO':
+            phase = self.states.ZERO
+        elif flag.fsm_state_command == 'gotoWALKAMP' and wbc_requested and zero_ready:
+            # WALKAMP is only the Dex-RL driver's 29-axis publication allowlist entry.
+            phase = self.states.WALKAMP
+        else:
+            return
+        if phase == self.phase:
+            return
+        self._exit_phase()
+        self.phase = phase
+        if phase == self.states.ZERO:
+            self.zero.on_enter()
+            self._zero_stable_since = None
+        elif phase == self.states.WALKAMP:
+            self.tick = 0
+            self._handoff_origin = self._last_serial_command
+
+    def _exit_phase(self):
+        if self.phase == self.states.ZERO:
+            self.zero.on_exit()
+        elif self._stop_holding:
+            self.stop_state.on_exit()
+            self._stop_holding = False
+
+    def _joint_command(self, state, flag, wbc_requested):
+        data, tail = self.data, self.tail
+        data.q_a_[tail], data.q_dot_a_[tail], data.tau_a_[tail] = state
+        self._transition(flag, state, wbc_requested)
+        if self.phase != self.states.WALKAMP:
+            if self.phase == self.states.STOP and not self._stop_holding:
+                # Dex-RL STOP latches the measured pose after parallel-to-serial conversion.
+                self.stop_state.on_enter()
+                self._stop_holding = True
+            controller = self.stop_state if self.phase == self.states.STOP else self.zero
+            controller.run(flag)
+            command = JointCommand(data.q_d_[tail], data.q_dot_d_[tail], data.tau_d_[tail],
+                                   data.joint_kp_p_, data.joint_kd_p_)
+        else:
+            quaternion = data.get_robot_quat()
+            if self.tick == 0:
+                self.policy.enter(quaternion)
+            if self.tick % 2 == 0:
+                self.target = self.policy.step(state, quaternion, data.get_angular_velocity())
+            target = JointCommand(self.target, self.zeros, self.zeros, self.policy.kp, self.policy.kd)
+            command = self._handoff_command(target)
+            self.tick += 1
+        data.q_d_s_[tail] = command.position
+        return command
+
+    def _handoff_command(self, target):
+        start = self._handoff_origin
+        if self.tick == 0:
+            return start
+        if self.tick >= HANDOFF_TICKS:
+            return target
+        progress = self.tick / HANDOFF_TICKS
+        blend = progress**2 * (3. - 2. * progress)
+        kp_before, kp_after = (1. - blend) * start.kp, blend * target.kp
+        kp = kp_before + kp_after
+        kd = (1. - blend) * start.kd + blend * target.kd
+        # ZERO and standing WBC both command zero speed and feedforward effort.
+        # Weight position by KP so the serial PD effort interpolates at the same feedback.
+        position = (kp_before * start.position + kp_after * target.position) / kp
+        return JointCommand(position, self.zeros, self.zeros, kp, kd)
+
+    def damping_stop(self, flag, position=None):
+        self._exit_phase()
+        self.phase = self.states.STOP
+        self._damping = True
+        self._last_serial_command = None
+        position = self.zeros if position is None else position
+        # Damping-only stop matches Dex-RL's fault path and bypasses the position-PD conversion.
+        return self._send(JointCommand(position, self.zeros, self.zeros, self.zeros, np.ones_like(self.zeros)), flag)
+
+    def _send(self, command, flag):
+        io, data, tail = self.interface, self.data, self.tail
+        data.q_d_[tail], data.q_dot_d_[tail], data.tau_d_[tail] = command[:3]
+        data.joint_kp_p_[:], data.joint_kd_p_[:] = command[3:]
+        io.update_param(current_state=self.phase)
+        io.convert_to_motor_commands()
+        if self.publish:
+            io.publish_motor_commands(flag)
+        return command

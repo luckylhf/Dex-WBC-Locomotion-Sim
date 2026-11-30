@@ -98,7 +98,7 @@ class Measurements:
             raise FloatingPointError('Non-finite MuJoCo state')
 
 
-def initialize(preview, out, ticks):
+def initial_controller(preview, out):
     metadata = {key:contract[key] for key in ('feature_contract','model_sha256','joint_names',
                                              'goal_frames','control_dt','tracked_bodies')}
     metadata['num_frames'] = 2
@@ -109,7 +109,11 @@ def initialize(preview, out, ticks):
                         root_R=np.repeat(ROT[None],2,axis=0),q=np.tile(q0,(2,1)),
                         root_v=np.zeros((2,3)),root_w=np.zeros((2,3)),qd=np.zeros((2,len(q0))),
                         goal=np.tile(preview.goal(0),(2,1)))
-    controller = Controller(bundle,path)
+    return Controller(bundle, path)
+
+
+def initialize(preview, out, ticks):
+    controller = initial_controller(preview, out)
     plant = Plant(controller)
     controller.frames = ticks+1
     controller.reference['goal'] = np.zeros((ticks+1,contract['goal_dim']),dtype=np.float32)

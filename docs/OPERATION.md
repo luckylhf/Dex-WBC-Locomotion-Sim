@@ -2,6 +2,8 @@
 
 ## 安装和启动
 
+以下命令用于仿真。真机零速入口使用单独的 CPython 3.12 和 ROS 2 Jazzy 环境，见 [真机零速入口](DEPLOYMENT_RECOMMENDATIONS.md#6-真机零速入口)。
+
 先按 [README](../README.md#克隆后离线安装) 解压仓库中的离线 wheels。`./install.sh` 使用 `--no-index` 将 `wheels/` 中的固定版本依赖安装到本目录 `.venv`。可用 `DEX_V7_BOOTSTRAP_PYTHON` 指向现有的 Python 3.11。安装固定依赖需要本机支持该架构的 wheel 与 Python `venv`。使用现有隔离解释器时，可将 `DEX_V7_PYTHON` 指向环境中 Python 的绝对路径。
 
 ```bash

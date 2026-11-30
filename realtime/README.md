@@ -37,14 +37,14 @@ MUJOCO_GL=egl "$dex_python" -m realtime.video ./out/dex-v7-live-demo ./out/dex-v
 ```bash
 source env.sh
 "$dex_python" -m realtime.carry_viewer --out ./out/dex-carry-viewer                 # 0.65 kg 空箱
-"$dex_python" -m realtime.carry_viewer --added-mass 10 --out ./out/dex-carry-10kg   # 腕端各 5 kg
+"$dex_python" -m realtime.carry_viewer --added-mass 10 --brace --out ./out/dex-carry-10kg  # 腕端各 5 kg，启用接重补偿
 "$dex_python" -m realtime.carry_viewer --content-mass 10 --out ./out/dex-carry-box10  # 箱内物品 10 kg
 "$dex_python" -m realtime.hand_viewer --out ./out/dex-hand-viewer                    # 空手，无箱
 ```
 
 `--mass` 是空箱壳体质量，`--added-mass` 是两手抓持点各加一半的配重，`--content-mass` 是躺在箱底的物品质量（约 6 cm 高的一块，重心在箱底上方 3 cm，无额外碰撞形状）。三者相加即总重（空箱 0.65 kg；`--content-mass 10` 为 10.65 kg）。窗口内不落盘，退出时写 `telemetry.npy`、`clearance.npy`、`rollout.npz`、`run.json`，空手入口另写 `rollout.trajectory.npz` 与 `commands.npz`；指定 `--out` 时抱箱入口另存 `box_model.mjb`。产物字段与批处理入口一致，`realtime.carry_report` 可直接读取，但交互路线不按验收时序走停，报告的分段与速度检查不代表验收结论。
 
-带载（`--content-mass` 或 `--added-mass` 配 `--brace`）会自动打开 `realtime.carry_load_transfer` 里的 `BracedStanding`：用腕部实测力驱动腰后仰、腿部移重和手臂阻尼，并在 `--transfer-start`（默认 5 s）把外部承重托架撤掉，复现"搬起箱子"的接重过程。`--no-brace` 可关掉这层补偿（10 kg 下会明显下沉）。箱内物品的重心在箱子中间，比腕端配重点前移 0.157 m，因此走 `content_profile` 的混合标定：前进用空箱档位乘 1.27，横移/转向沿用带载档位；`--lean-gain`/`--com-gain` 默认取 0.30/1.25（腕端配重仍为 0.20/1.0）。
+`--content-mass` 默认启用 `BracedStanding`，可用 `--no-brace` 关闭自动补偿。`--added-mass` 通过 `--brace` 启用接重补偿。补偿使用腕部仿真力驱动腰后仰、腿部移重和手臂阻尼，从 `--transfer-start`（默认 5 s）开始撤除外部承重托架。箱内物品的重心在箱子中间，比腕端配重点前移 0.157 m，因此使用 `content_profile` 的混合标定。前进用空箱档位乘 1.27，横移和转向沿用带载档位。`--lean-gain` 和 `--com-gain` 默认取 0.30 和 1.25，腕端配重模式分别为 0.20 和 1.0。
 
 按键：`W`/`S`（或 `↑`/`↓`）调 vx，`A`/`D`（或 `←`/`→`）调 vy，`Q`/`E` 调转向角速度 wz，`SPACE`、`C` 或 `0` 全部归零，`1`–`4` 只把 vx 设为 0.10、0.20、0.30、0.40，`G` 开关抓持（空手入口无箱，按下只提示），`R` 重置到起始站姿，`P` 打印估重（空手入口打印骨盆高度与胸腔姿态），`F` 存盘，`ESC` 退出。各轴按标定档位步进：vx 为 0、±0.10、±0.15…0.40（正向到 0.40，后退到 −0.30），vy 为 0、±0.05…±0.30，wz 为 0、±0.15、±0.30、±0.45。改速仍受规划前瞻限制，指令约 0.25 s 后才进入参考。`R` 重置前会把上一段写到 `segment_N/`。窗口按键需先点击窗口取得焦点；若某个键没反应，用 `--log-keys` 启动可看到窗口实际送达的 GLFW 键码。
 
